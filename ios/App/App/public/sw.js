@@ -14,7 +14,7 @@
  *               network-first (falling back to cache) for everything else
  */
 
-const CACHE_NAME = 'sleepsensor-v8';
+const CACHE_NAME = 'sleepsensor-v9';
 
 const APP_SHELL = [
   '/',
@@ -26,9 +26,16 @@ const APP_SHELL = [
   '/js/apnea-detector.js',
   '/js/audio-worklet-processor.js',
   '/js/classifier.js',
+  '/js/clip-rescan.js',
   '/js/features.js',
+  '/js/junk-cleanup.js',
+  '/js/loudness.js',
   '/js/model-weights.js',
+  '/js/night-clips.js',
+  '/js/night-export.js',
+  '/js/resp-rate.js',
   '/js/smoothing.js',
+  '/js/sound-shape.js',
   '/js/storage.js',
   '/js/session-recovery.js',
   '/js/native-bridge.js',
@@ -40,6 +47,7 @@ const APP_SHELL = [
   '/js/charts.js',
   '/js/wake-lock.js',
   '/js/utils.js',
+  '/js/zip.js',
 ];
 
 const TFJS_HOST = 'cdn.jsdelivr.net';

@@ -23,6 +23,9 @@ export async function run() {
 
   eq(kindOf('bruxism'), 'grind', 'bruxism -> grind');
   eq(kindOf('speech'), 'talk', 'speech -> talk');
+  eq(kindOf('noise', 'breathing'), 'snore', 'breathing subtype -> snore & breathing');
+  eq(kindOf('noise', 'cough'), 'talk', 'cough subtype -> talk / vocal');
+  eq(kindOf('noise', 'movement'), 'movement', 'movement subtype -> movement');
   const m = buildNightModel({ session, events, highlights, clips });
   ok(!m.items.some((i) => i.clipId === 'ca2'), 'unlikely breathing pause (p < 0.6) not listed');
   eq(m.groups.map((g) => g.key).join(','), 'snore,grind,apnea,other', 'groups in kind order, empty kinds hidden');
@@ -47,6 +50,9 @@ export async function run() {
   ok(open.includes('Share 2 clips (.wav)'), 'selection count on share');
   ok(open.includes('data-action="select-all"') && open.includes('>Clear<'), 'select all / clear toggle');
   ok(open.includes('Show less'), 'collapse button');
+  const filteredGrind = renderNightClips(m, { filter: 'grind' });
+  eq((filteredGrind.match(/class="nc-row/g) || []).length, 1, 'category filter "grind" shows only grinding clip');
+  ok(filteredGrind.includes('data-filter-kind="grind" role="tab" aria-selected="true"'), 'active filter pill marked aria-selected');
   ok(!renderNightClips(buildNightModel({ session, events: [], highlights: [], clips: [] })).includes('nc-row'), 'empty night: no rows');
   pass('night clips are grouped, summarised and compact');
 }

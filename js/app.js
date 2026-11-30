@@ -38,6 +38,7 @@ class App {
     this.isRecording = false;
     this.snoringCount = 0;
     this.bruxismCount = 0;
+    this.movementCount = 0;
     this.noiseCount = 0;
     this.elapsedInterval = null;
     this.startTime = null;
@@ -463,6 +464,8 @@ class App {
       // Reset stats
       document.getElementById('stat-snoring-count').textContent = '0';
       document.getElementById('stat-bruxism-count').textContent = '0';
+      const moveEl = document.getElementById('stat-movement-count');
+      if (moveEl) moveEl.textContent = '0';
       document.getElementById('stat-noise-count').textContent = '0';
       document.getElementById('stat-elapsed').textContent = '00:00:00';
 
@@ -644,10 +647,16 @@ class App {
   // ========== EVENTS ==========
 
   _onEvent(event) {
-    // a sound first logged as generic noise, now recognised as snoring/grinding
-    if (event.upgradedFrom === 'noise' && this.noiseCount > 0) {
-      this.noiseCount--;
-      document.getElementById('stat-noise-count').textContent = this.noiseCount;
+    // a sound first logged as generic noise/movement, now recognised as snoring/grinding
+    if (event.upgradedFrom === 'noise') {
+      if (event.upgradedSubtype === 'movement' && this.movementCount > 0) {
+        this.movementCount--;
+        const moveEl = document.getElementById('stat-movement-count');
+        if (moveEl) moveEl.textContent = this.movementCount;
+      } else if (this.noiseCount > 0) {
+        this.noiseCount--;
+        document.getElementById('stat-noise-count').textContent = this.noiseCount;
+      }
     }
     if (event.type === 'snoring') {
       this.snoringCount++;
@@ -655,6 +664,10 @@ class App {
     } else if (event.type === 'bruxism') {
       this.bruxismCount++;
       document.getElementById('stat-bruxism-count').textContent = this.bruxismCount;
+    } else if (event.type === 'noise' && event.subtype === 'movement') {
+      this.movementCount++;
+      const moveEl = document.getElementById('stat-movement-count');
+      if (moveEl) moveEl.textContent = this.movementCount;
     } else if (event.type === 'noise') {
       this.noiseCount++;
       document.getElementById('stat-noise-count').textContent = this.noiseCount;
@@ -670,17 +683,26 @@ class App {
 
     // Set content
     if (event.type === 'snoring') {
-      typeEl.textContent = 'Snoring detected';
+      typeEl.textContent = event.subtype === 'breathing' ? 'Heavy breathing' : 'Snoring detected';
       iconEl.textContent = '😴';
     } else if (event.type === 'bruxism') {
       typeEl.textContent = 'Grinding detected';
       iconEl.textContent = '😬';
-    } else if (event.type === 'noise') {
-      typeEl.textContent = 'Noise detected';
-      iconEl.textContent = '🔊';
     } else if (event.type === 'apnea') {
       typeEl.textContent = 'Breathing pause';
       iconEl.textContent = '🫁';
+    } else if (event.type === 'click') {
+      typeEl.textContent = 'Clicks / snaps';
+      iconEl.textContent = '🦷';
+    } else if (event.subtype === 'movement') {
+      typeEl.textContent = 'Movement detected';
+      iconEl.textContent = '🛏️';
+    } else if (event.subtype === 'talk' || event.subtype === 'cough') {
+      typeEl.textContent = event.subtype === 'cough' ? 'Cough / vocal' : 'Talking / vocal';
+      iconEl.textContent = '💬';
+    } else {
+      typeEl.textContent = 'Sound detected';
+      iconEl.textContent = '🔊';
     }
 
     if (event.type === 'apnea') {
@@ -754,11 +776,25 @@ class App {
   async _loadReport(sessionId) {
     if (!this.storage) return;
 
-    const session = await this.storage.getSession(sessionId);
+    let session = await this.storage.getSession(sessionId);
     if (!session || !session.endTime) {
       document.getElementById('report-empty').removeAttribute('hidden');
       document.getElementById('report-content').setAttribute('hidden', '');
       return;
+    }
+
+    // Automatically re-scan older nights once so mislabelled "Buzzing"/"Noise" or
+    // hidden real sleep clips are upgraded into Snoring, Grinding, Movement, etc.
+    if (session.rescanVersion !== 2 && !String(sessionId).startsWith('sample-')) {
+      try {
+        const { rescanSession } = await import('./clip-rescan.js');
+        const r = await rescanSession(this.storage, sessionId, this.classifier);
+        if (r.updated > 0) {
+          session = (await this.storage.getSession(sessionId)) || session;
+        }
+      } catch (e) {
+        console.warn('auto-rescan skipped:', e);
+      }
     }
 
     document.getElementById('report-empty').setAttribute('hidden', '');
@@ -768,13 +804,29 @@ class App {
     document.getElementById('report-date').textContent =
       formatDate(session.startTime) + (session.recovered ? ' · ended unexpectedly' : '') + listeningNote(session);
 
+    // Timeline & events
+    const events = await this.storage.getEventsBySession(sessionId);
+
     // Summary cards
     const totalSleep = session.totalDuration || ((session.endTime - session.startTime) / 1000);
+    const activeEvents = events.filter((e) => !e.filtered);
+    const moveEvents = activeEvents.filter((e) => e.type === 'movement' || e.subtype === 'movement');
+    const moveDur =
+      typeof session.movementDuration === 'number'
+        ? session.movementDuration
+        : moveEvents.reduce((a, e) => a + (e.duration || 0), 0);
+    const moveEps =
+      typeof session.movementEpisodes === 'number' ? session.movementEpisodes : moveEvents.length;
+
     document.getElementById('report-sleep-time').textContent = formatDuration(totalSleep);
     document.getElementById('report-snoring-time').textContent = formatDuration(session.snoringDuration || 0);
     document.getElementById('report-bruxism-time').textContent = formatDuration(session.bruxismDuration || 0);
     document.getElementById('report-snoring-pct').textContent = toPercent(session.snoringDuration || 0, totalSleep);
     document.getElementById('report-bruxism-pct').textContent = toPercent(session.bruxismDuration || 0, totalSleep);
+    const moveTimeEl = document.getElementById('report-movement-time');
+    if (moveTimeEl) moveTimeEl.textContent = formatDuration(moveDur);
+    const moveSubEl = document.getElementById('report-movement-sub');
+    if (moveSubEl) moveSubEl.textContent = `${moveEps} episode${moveEps === 1 ? '' : 's'}`;
     document.getElementById('report-noise-count').textContent = String(session.noiseEpisodes || 0);
     document.getElementById('report-loudest').textContent =
       typeof session.loudestDbA === 'number'
@@ -784,8 +836,6 @@ class App {
           ? `peak ${Math.round(session.loudestDb)} dBFS`
           : '';
 
-    // Timeline
-    const events = await this.storage.getEventsBySession(sessionId);
     if (!this.timeline) {
       this.timeline = new Timeline(document.getElementById('timeline-canvas'));
     }
@@ -812,6 +862,7 @@ class App {
       expanded: new Set(),
       selected: new Set(),
       showFiltered: false,
+      filter: 'all',
     };
     this._renderNightClips();
   }
@@ -891,6 +942,13 @@ class App {
         this._playClip(play.dataset.clipId, play);
         return;
       }
+      const chip = e.target.closest('.nc-chip[data-filter-kind]');
+      if (chip) {
+        const k = chip.dataset.filterKind;
+        nc.filter = k === 'all' || nc.filter === k ? 'all' : k;
+        this._renderNightClips();
+        return;
+      }
       if (e.target.closest('[data-toggle-filtered]')) {
         nc.showFiltered = !nc.showFiltered;
         this._renderNightClips();
@@ -906,7 +964,13 @@ class App {
       const act = e.target.closest('[data-action]');
       if (act && act.dataset.action === 'select-all') {
         if (nc.selected.size) nc.selected.clear();
-        else [...nc.model.items, ...(nc.showFiltered ? nc.model.filtered || [] : [])].forEach((i) => nc.selected.add(i.clipId));
+        else {
+          const pool =
+            nc.filter && nc.filter !== 'all'
+              ? nc.model.items.filter((i) => i.kind === nc.filter)
+              : [...nc.model.items, ...(nc.showFiltered ? nc.model.filtered || [] : [])];
+          pool.forEach((i) => nc.selected.add(i.clipId));
+        }
         this._renderNightClips();
         return;
       }
@@ -1304,6 +1368,35 @@ class App {
       this._runExport(e.currentTarget, document.getElementById('setting-export-status'), {});
     });
 
+    // Re-scan stored clips with the upgraded snoring / grinding / movement detector
+    document.getElementById('setting-rescan-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const status = document.getElementById('setting-rescan-status');
+      const { rescanAllNights } = await import('./clip-rescan.js');
+      btn.disabled = true;
+      this._btnBusy(btn, 'Re-scanning clips…');
+      try {
+        const r = await rescanAllNights(this.storage, this.classifier);
+        if (status) {
+          status.textContent = r.updated
+            ? `Updated ${r.updated} clip${r.updated === 1 ? '' : 's'} across ${r.nights} night${r.nights === 1 ? '' : 's'}${r.unhidden ? ` (${r.unhidden} recovered from filtered)` : ''}.`
+            : 'All saved clips are already up to date.';
+          status.hidden = false;
+        }
+        this._updateStorageUsage();
+        this._loadHistory();
+        if (this.currentSessionId) await this._loadReport(this.currentSessionId).catch(() => {});
+      } catch (err) {
+        if (status) {
+          status.textContent = `Re-scan failed: ${(err && err.message) || err}`;
+          status.hidden = false;
+        }
+      } finally {
+        this._btnBusy(btn, null);
+        btn.disabled = false;
+      }
+    });
+
     // Clean up the junk clips older builds saved for quiet breathing
     document.getElementById('setting-cleanup-btn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -1470,9 +1563,14 @@ class App {
         endTime: now - 30 * 60 * 1000,
         totalDuration: 7.5 * 3600,
         snoringDuration: 38 * 60,
+        breathingDuration: 10 * 60,
         bruxismDuration: 11 * 60,
+        movementDuration: 4 * 60,
+        talkDuration: 20,
         snoringEpisodes: 16,
         bruxismEpisodes: 5,
+        movementEpisodes: 3,
+        talkEpisodes: 1,
         noiseDuration: 8 * 60,
         noiseEpisodes: 7,
         snoringPercentage: 8.4,
@@ -1484,15 +1582,21 @@ class App {
         apneaDuration: ahi.totalPauseSec,
         estimatedAhi: ahi.estimatedAhi,
         ahiSeverity: ahi.severity,
+        rescanVersion: 2,
       };
       await this.storage.createSession(session);
       await this.storage.updateSession(sessionId, {
         endTime: session.endTime,
         totalDuration: session.totalDuration,
         snoringDuration: session.snoringDuration,
+        breathingDuration: session.breathingDuration,
         bruxismDuration: session.bruxismDuration,
+        movementDuration: session.movementDuration,
+        talkDuration: session.talkDuration,
         snoringEpisodes: session.snoringEpisodes,
         bruxismEpisodes: session.bruxismEpisodes,
+        movementEpisodes: session.movementEpisodes,
+        talkEpisodes: session.talkEpisodes,
         noiseDuration: session.noiseDuration,
         noiseEpisodes: session.noiseEpisodes,
         snoringPercentage: session.snoringPercentage,
@@ -1504,6 +1608,7 @@ class App {
         apneaDuration: session.apneaDuration,
         estimatedAhi: session.estimatedAhi,
         ahiSeverity: session.ahiSeverity,
+        rescanVersion: 2,
       });
 
       // Synthetic WAV generator helper
@@ -1538,9 +1643,12 @@ class App {
       const sampleEvents = [
         { type: 'snoring', offsetSec: 2400, dur: 120, conf: 0.94, sev: 'mild' },
         { type: 'snoring', offsetSec: 4200, dur: 240, conf: 0.96, sev: 'moderate' },
+        { type: 'snoring', offsetSec: 5800, dur: 95, conf: 0.78, sev: 'mild', subtype: 'breathing' },
         { type: 'bruxism', offsetSec: 7200, dur: 85, conf: 0.88, sev: 'moderate' },
         { type: 'noise', offsetSec: 10800, dur: 45, conf: 0.75, sev: 'mild', peakDb: -22 },
+        { type: 'noise', offsetSec: 12100, dur: 22, conf: 0.82, sev: 'mild', peakDb: -20, subtype: 'movement' },
         { type: 'snoring', offsetSec: 14400, dur: 360, conf: 0.98, sev: 'severe' },
+        { type: 'noise', offsetSec: 16200, dur: 16, conf: 0.76, sev: 'mild', peakDb: -24, subtype: 'talk' },
         { type: 'bruxism', offsetSec: 18000, dur: 140, conf: 0.91, sev: 'severe' },
         { type: 'snoring', offsetSec: 21600, dur: 180, conf: 0.92, sev: 'moderate' },
         { type: 'noise', offsetSec: 24000, dur: 30, conf: 0.80, sev: 'moderate', peakDb: -14, subtype: 'movement' },

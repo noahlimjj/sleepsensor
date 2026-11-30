@@ -18,6 +18,7 @@
 
 import { extractFeatures, FEATURE_NAMES } from './features.js';
 import { MODEL as RAW_MODEL } from './model-weights.js';
+import { classifyAcoustic } from './sound-shape.js';
 
 const MODEL =
   RAW_MODEL &&
@@ -104,15 +105,37 @@ export class Classifier {
 
     let probs;
     let classList = CLASSES;
+    let subtype = null;
+    let acousticGrind = false;
+    let shape = null;
     if (this.cnn) {
       probs = this._cnnInfer(spectrogram);
       classList = this.cnnMeta.classes;
     } else {
       // loudnessGain normalises a quiet phone recording to the levels the model
-      // was trained on (the spectrogram itself is already level-normalised)
+      // was trained on; activeRms prevents a brief snore/grind from being diluted
+      // by surrounding silence, and hpZcr avoids 50/60 Hz hum zero-crossing bias.
       const gain = typeof hints.loudnessGain === 'number' ? hints.loudnessGain : 1;
-      const feats = extractFeatures(spectrogram, rms != null && gain !== 1 ? { ...hints, rms: rms * gain } : hints);
-      probs = MODEL ? this._infer(feats) : this._heuristic(feats, rms);
+      const effRms =
+        rms != null && typeof hints.activeRms === 'number'
+          ? Math.max(rms, hints.activeRms * 0.65)
+          : rms;
+      const featHints = {
+        ...hints,
+        ...(effRms != null ? { rms: effRms * gain } : {}),
+        ...(typeof hints.hpZcr === 'number' ? { zcr: hints.hpZcr } : {}),
+      };
+      const feats = extractFeatures(spectrogram, featHints);
+      probs = MODEL ? this._infer(feats) : this._heuristic(feats, effRms);
+      if (spectrogram.length >= 128 * 16) {
+        const rawScores = {};
+        classList.forEach((c, i) => (rawScores[c] = probs[i]));
+        const fused = classifyAcoustic(spectrogram, rawScores, hints);
+        probs = classList.map((c) => fused.scores[c] ?? 0);
+        subtype = fused.subtype;
+        acousticGrind = !!fused.acousticGrind;
+        shape = fused.shape;
+      }
     }
 
     let arg = 0;
@@ -122,7 +145,7 @@ export class Classifier {
 
     const scores = {};
     classList.forEach((c, i) => (scores[c] = round3(probs[i])));
-    return { type, confidence: round3(probs[arg]), scores, db };
+    return { type, confidence: round3(probs[arg]), scores, db, ...(subtype ? { subtype } : {}), ...(acousticGrind ? { acousticGrind: true } : {}), ...(shape ? { shape } : {}) };
   }
 
   _cnnInfer(spec) {

@@ -4,11 +4,15 @@
    ============================================================ */
 
 import { formatTime, roundRectPath, isVisible } from './utils.js';
+import { kindOf } from './night-clips.js';
 
 const COLORS = {
-  snoring: '#ffffff',
-  bruxism: '#888888',
-  noise: '#555555',
+  snore: '#ffffff',
+  grind: '#f5a524',
+  movement: '#7fd17f',
+  talk: '#b18cff',
+  buzz: '#ffd84d',
+  other: '#555555',
   apnea: '#00d2ff',
   click: '#ff6b8a',
 };
@@ -69,14 +73,16 @@ export class Timeline {
     if (roundRectPath(ctx, 0, barY, w, barH, radius)) ctx.fill();
 
     // event segments — breathing pauses last so they sit on top of the snoring
-    // run they interrupt
-    const ordered = [...events].sort((a, b) => (a.type === 'apnea') - (b.type === 'apnea'));
+    // run they interrupt; skip filtered-out events
+    const active = events.filter((e) => !e.filtered && !(e.type === 'apnea' && (e.confidence ?? 0) < 0.6));
+    const ordered = [...active].sort((a, b) => (a.type === 'apnea') - (b.type === 'apnea'));
     for (const event of ordered) {
       const x = Math.max(0, Math.min(w, ((event.startTime - session.startTime) / totalMs) * w));
       let eventW = Math.max(3, ((event.endTime - event.startTime) / totalMs) * w);
       if (x + eventW > w) eventW = w - x;
       if (eventW <= 0) continue;
-      ctx.fillStyle = COLORS[event.type] || '#cccccc';
+      const k = kindOf(event.type, event.subtype);
+      ctx.fillStyle = COLORS[k] || '#cccccc';
       ctx.beginPath();
       if (roundRectPath(ctx, x, barY, eventW, barH, radius)) ctx.fill();
     }

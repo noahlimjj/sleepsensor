@@ -157,15 +157,19 @@
       <div class="live-stats" id="live-stats">
         <div class="live-stat live-stat--snoring">
           <span class="live-stat-value" id="stat-snoring-count">0</span>
-          <span class="live-stat-label">Snoring</span>
+          <span class="live-stat-label">Snore / Breath</span>
         </div>
         <div class="live-stat live-stat--bruxism">
           <span class="live-stat-value" id="stat-bruxism-count">0</span>
           <span class="live-stat-label">Grinding</span>
         </div>
+        <div class="live-stat live-stat--movement">
+          <span class="live-stat-value" id="stat-movement-count">0</span>
+          <span class="live-stat-label">Movement</span>
+        </div>
         <div class="live-stat live-stat--noise">
           <span class="live-stat-value" id="stat-noise-count">0</span>
-          <span class="live-stat-label">Noise</span>
+          <span class="live-stat-label">Other</span>
         </div>
       </div>
 
@@ -233,7 +237,7 @@
           <div class="summary-card summary-card--snoring">
             <div class="summary-card-icon">😴</div>
             <div class="summary-card-value" id="report-snoring-time">--</div>
-            <div class="summary-card-label">Snoring</div>
+            <div class="summary-card-label">Snoring &amp; Breathing</div>
             <div class="summary-card-sub" id="report-snoring-pct">--</div>
           </div>
           <div class="summary-card summary-card--bruxism">
@@ -241,6 +245,12 @@
             <div class="summary-card-value" id="report-bruxism-time">--</div>
             <div class="summary-card-label">Grinding</div>
             <div class="summary-card-sub" id="report-bruxism-pct">--</div>
+          </div>
+          <div class="summary-card summary-card--movement">
+            <div class="summary-card-icon">🛏️</div>
+            <div class="summary-card-value" id="report-movement-time">--</div>
+            <div class="summary-card-label">Movement</div>
+            <div class="summary-card-sub" id="report-movement-sub">--</div>
           </div>
           <div class="summary-card summary-card--noise">
             <div class="summary-card-icon">🔊</div>
@@ -264,9 +274,11 @@
           </div>
           <div class="timeline-legend">
             <span class="legend-item"><span class="legend-dot legend-dot--quiet"></span>Quiet</span>
-            <span class="legend-item"><span class="legend-dot legend-dot--snoring"></span>Snoring</span>
+            <span class="legend-item"><span class="legend-dot legend-dot--snoring"></span>Snoring / Breath</span>
             <span class="legend-item"><span class="legend-dot legend-dot--bruxism"></span>Grinding</span>
-            <span class="legend-item"><span class="legend-dot legend-dot--noise"></span>Noise</span>
+            <span class="legend-item"><span class="legend-dot legend-dot--movement"></span>Movement</span>
+            <span class="legend-item"><span class="legend-dot legend-dot--talk"></span>Vocal</span>
+            <span class="legend-item"><span class="legend-dot legend-dot--noise"></span>Other</span>
             <span class="legend-item"><span class="legend-dot legend-dot--apnea"></span>Breathing Pause</span>
           </div>
         </section>
@@ -441,6 +453,13 @@
             <span class="setting-btn-label">Export last night (zip: clips + log)</span>
           </button>
           <p class="setting-hint" id="setting-export-status" hidden></p>
+        </div>
+        <div class="setting-row setting-row--action">
+          <button class="setting-btn" id="setting-rescan-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            <span class="setting-btn-label">Re-analyse &amp; categorize past nights</span>
+          </button>
+          <p class="setting-hint" id="setting-rescan-status" hidden></p>
         </div>
         <div class="setting-row setting-row--action">
           <button class="setting-btn" id="setting-cleanup-btn">

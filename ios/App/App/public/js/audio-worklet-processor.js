@@ -396,6 +396,41 @@ function zcr(buf) {
   return c / Math.max(1, buf.length - 1);
 }
 
+/**
+ * 2nd-order Butterworth 110 Hz high-pass filter.
+ * Strips DC offset, 50/60 Hz mains hum, and sub-bass AC/room rumble so quiet
+ * bedside snoring, heavy breathing, teeth grinding, and movement stand out
+ * clearly in `hpActiveRms` / `hpQuietRms` and `hpZcr` isn't suppressed by hum.
+ */
+function highpass110(buf, fs = 16000) {
+  const n = buf.length;
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+  const w0 = (2 * Math.PI * 110) / fs;
+  const c = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * Math.SQRT1_2);
+  const a0 = 1 + alpha;
+  const b0 = (1 + c) / 2 / a0;
+  const b1 = -(1 + c) / a0;
+  const b2 = (1 + c) / 2 / a0;
+  const a1 = (-2 * c) / a0;
+  const a2 = (1 - alpha) / a0;
+  let x1 = buf[0];
+  let x2 = buf[0];
+  let y1 = 0;
+  let y2 = 0;
+  for (let i = 0; i < n; i++) {
+    const x = buf[i];
+    const y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1;
+    x1 = x;
+    y2 = y1;
+    y1 = y;
+    out[i] = y;
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Worklet processor (only defined when running in the audio thread)
 // ---------------------------------------------------------------------------
@@ -511,6 +546,11 @@ if (typeof registerProcessor !== 'undefined' && typeof AudioWorkletProcessor !==
       const active = maxFrameRms(this.window);
       const quiet = quietFrameRms(this.window);
       const zc = zcr(this.window);
+      const hp = highpass110(this.window, SR);
+      const hpRms = rms(hp);
+      const hpActiveRms = maxFrameRms(hp);
+      const hpQuietRms = quietFrameRms(hp);
+      const hpZcr = zcr(hp);
       const timestamp = currentTime;
       // A-weighted equivalent level (LAeq) and Fast max (LAFmax) as RMS values
       const laeq = this._aN ? Math.sqrt(this._aSum / this._aN) : 0;
@@ -520,8 +560,8 @@ if (typeof registerProcessor !== 'undefined' && typeof AudioWorkletProcessor !==
       this._aFastMax = 0;
       const breath = this.breath.take(); // 1–4 kHz level per 100 ms, for breathing pauses
       const clicks = detectClicks(this.window, SR, this.threshold);
-      if (active < this.threshold) {
-        this.port.postMessage({ type: 'silence', timestamp, rms: energy, activeRms: active, quietRms: quiet, peak, zcr: zc, laeq, lafMax, breath, clicks });
+      if (active < this.threshold && hpActiveRms < this.threshold * 0.7) {
+        this.port.postMessage({ type: 'silence', timestamp, rms: energy, activeRms: active, quietRms: quiet, hpRms, hpActiveRms, hpQuietRms, hpZcr, peak, zcr: zc, laeq, lafMax, breath, clicks });
       } else {
         const spec = melSpectrogram(this.window, {
           fftSize: FFT_SIZE,
@@ -532,7 +572,7 @@ if (typeof registerProcessor !== 'undefined' && typeof AudioWorkletProcessor !==
           melFb: this.melFb,
         });
         this.port.postMessage(
-          { type: 'spectrogram', data: spec, timestamp, rms: energy, activeRms: active, quietRms: quiet, peak, zcr: zc, laeq, lafMax, breath, clicks },
+          { type: 'spectrogram', data: spec, timestamp, rms: energy, activeRms: active, quietRms: quiet, hpRms, hpActiveRms, hpQuietRms, hpZcr, peak, zcr: zc, laeq, lafMax, breath, clicks },
           [spec.buffer]
         );
       }
@@ -604,5 +644,6 @@ if (typeof module !== 'undefined' && module.exports) {
     createLevelMeter,
     createBreathMeter,
     zcr,
+    highpass110,
   };
 }

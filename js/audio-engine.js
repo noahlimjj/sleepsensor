@@ -69,18 +69,23 @@ const RECENT_QUIET_MARGIN_DB = 2;
 // a fan switching on) still registers until the floor catches up
 const RECENT_QUIET_MAX_LIFT_DB = 6;
 const DEFAULT_SENSITIVITY = 0.7;
-// the classifier's loudness feature was trained on close-mic recordings; a
-// phone across the bed hears the same sounds 10-20 dB quieter. Treat the room
-// floor as a reference and lift it to this level (capped) before classifying.
+// must match training/finetune.mjs: the shipped MLP was fine-tuned with the
+// ambient floor lifted to -50 dBFS (max +20 dB)
 const CLASSIFY_FLOOR_DB = -50;
 // a generic sound this far over the loud threshold (+1.5 dB) is logged from a
 // single window
 const SINGLE_WINDOW_RATIO = 1.19;
-// bout-level snoring: across a bout's windows the model's mean snoring
+// bout-level snoring / grinding: across a bout's windows the model's mean
 // probability is a steadier signal than any one window's top label
 const BOUT_MIN_WINDOWS = 3;
-const BOUT_SNORE_MEAN = 0.3;
+const BOUT_SNORE_MEAN = 0.25;
+const BOUT_BRUX_MEAN = 0.26;
 const MAX_LOUDNESS_GAIN_DB = 20;
+// respiratory cadence: sleepers breathe every ~4-10 s, so two snore/breath swells
+// up to 14 s apart belong to the same breathing rhythm even when separated by quiet exhalation
+const SNORE_CADENCE_GAP_MS = 14000;
+// phasic sleep bruxism (RMMA) often comes in short 0.5-2 s bursts 4-18 s apart
+const GRIND_BURST_GAP_MS = 20000;
 
 // loudest-moment highlights — capture the loudest sounds of the night by peak
 // amplitude, whatever they are (a shout, a bang, a dog, a snore). A window
@@ -104,8 +109,8 @@ const APNEA_AUDIBLE_BEFORE_MS = 180000;
 const APNEA_MAX_SEC = 60; // longer "pauses" are silence the mic could not resolve
 const AHI_MIN_AUDIBLE_SEC = 1800; // need 30 min of audible breathing for an estimate
 // phone handling: putting the phone down / picking it up to stop
-const SETTLE_MS = 60000;
-const HANDLING_TAIL_MS = 90000;
+const SETTLE_MS = 20000;
+const HANDLING_TAIL_MS = 35000;
 const APNEA_CLIP_TAIL_SEC = 8; // the recovery breaths; detection fires ~30 s later, so this audio exists
 
 // background-resilience watchdog
@@ -134,7 +139,8 @@ const BASELINE_WARMUP = 15; // 30 s before the baseline is trusted
 // only a few representative clips are kept, the rest are counted and timed
 const CLICK_CLUSTER_GAP_MS = 10000;
 const MAX_CLICK_CLIPS = 8;
-const GRINDISH_SCORE = 0.25; // model's grinding probability that always earns a clip
+const GRINDISH_SCORE = 0.2; // model's grinding probability that always earns a clip
+const SNOREISH_SCORE = 0.2; // model's snoring/breathing probability that bypasses baseline inflation
 const MIN_CLICKS_PER_EVENT = 2;
 const MAX_CLICK_TIMES = 4000;
 const TMJ_WINDOW_MS = 120000; // clicks this close to grinding: possibly TMJ/bruxism-related
@@ -517,10 +523,15 @@ export class AudioEngine {
       endTime,
       totalDuration,
       snoringDuration: round1(t.snoringDuration),
+      breathingDuration: round1(t.breathingDuration),
       bruxismDuration: round1(t.bruxismDuration),
+      movementDuration: round1(t.movementDuration),
+      talkDuration: round1(t.talkDuration),
       noiseDuration: round1(t.noiseDuration),
       snoringEpisodes: t.snoringEpisodes,
       bruxismEpisodes: t.bruxismEpisodes,
+      movementEpisodes: t.movementEpisodes,
+      talkEpisodes: t.talkEpisodes,
       noiseEpisodes: t.noiseEpisodes,
       snoringPercentage: pct(t.snoringDuration),
       bruxismPercentage: pct(t.bruxismDuration),
@@ -668,6 +679,11 @@ export class AudioEngine {
             peak: msg.peak,
             zcr: msg.zcr,
             activeRms: msg.activeRms,
+            hpRms: msg.hpRms,
+            hpActiveRms: msg.hpActiveRms,
+            hpQuietRms: msg.hpQuietRms,
+            hpZcr: msg.hpZcr,
+            clicks: msg.clicks,
             gate: this.noiseGate,
             loudnessGain: this.loudnessGain(),
           });
@@ -716,9 +732,12 @@ export class AudioEngine {
     return Math.max(msg.activeRms ?? 0, msg.rms ?? 0);
   }
 
-  _noteQuiet(msg) {
+  _noteQuiet(msg, isPositive = false) {
     const level = typeof msg.quietRms === 'number' ? msg.quietRms : this._level(msg);
     if (!this._recentQuiet) this._recentQuiet = [];
+    // Do not let a sustained positive event (movement, talking, heavy breathing)
+    // push its own elevated level into _recentQuiet and raise loudThreshold against itself
+    if (isPositive && this._recentQuiet.length > 0 && level > this.ambientFloor() * 1.8) return;
     this._recentQuiet.push(level);
     if (this._recentQuiet.length > RECENT_QUIET_WINDOWS) this._recentQuiet.shift();
   }
@@ -732,11 +751,27 @@ export class AudioEngine {
     else f = Math.min(level, f * Math.pow(10, FLOOR_RISE_DB / 20));
     // a dropout (digital silence) must not drag the floor to zero
     this._floor = Math.max(f, this.noiseGate * 0.25);
+
+    if (typeof msg.hpQuietRms === 'number') {
+      const hq = msg.hpQuietRms;
+      let hf = this._hpFloor ?? hq;
+      if (hq < hf) hf = hf * (1 - FLOOR_FALL) + hq * FLOOR_FALL;
+      else hf = Math.min(hq, hf * Math.pow(10, FLOOR_RISE_DB / 20));
+      this._hpFloor = Math.max(hf, this.noiseGate * 0.15);
+    }
   }
 
   /** Estimated background level (RMS) of the room. */
   ambientFloor() {
     return this._floor ?? this.noiseGate;
+  }
+
+  /** True when >110 Hz energy jumps clearly above the room's hum-free floor. */
+  _hpLoud(msg) {
+    if (typeof msg.hpActiveRms !== 'number') return false;
+    const hf = this._hpFloor ?? msg.hpQuietRms ?? this.noiseGate * 0.5;
+    const marginDb = 7.5 - 4.5 * this.sensitivity; // ~4.35 dB at 0.7 sensitivity
+    return msg.hpActiveRms >= Math.max(this.noiseGate * 0.7, hf * Math.pow(10, marginDb / 20));
   }
 
   /** Gain applied to the classifier's loudness feature (>= 1). */
@@ -763,46 +798,55 @@ export class AudioEngine {
   // "noise" when it is simply above the ambient floor, or negative.
   _effectiveType(result, msg, raw = null) {
     const min = this.classifier?.minConfidence ?? 0.35;
-    // at higher sensitivity a confident single-window snore/grind is not
+    // at moderate-to-high sensitivity a confident single-window snore/grind is not
     // swallowed by the HMM's lag while it is still catching up
-    if (
-      raw && this.sensitivity >= 0.55 &&
-      (raw.type === 'snoring' || raw.type === 'bruxism') &&
-      raw.type !== result.type && (raw.confidence || 0) >= 0.6
-    ) {
-      result = raw;
+    if (raw && this.sensitivity >= 0.5 && raw.type !== result.type) {
+      const snoreOk = raw.type === 'snoring' && (raw.confidence || 0) >= 0.48;
+      const bruxOk =
+        raw.type === 'bruxism' &&
+        ((raw.confidence || 0) >= 0.55 || (raw.acousticGrind && (raw.confidence || 0) >= 0.45));
+      if (snoreOk || bruxOk) result = raw;
     }
-    // bruxism is the lower-precision class — hold it to a higher bar so a hissy
-    // fan or distant traffic isn't logged as teeth grinding.
+    const subtype = (raw && raw.subtype) || null;
     if (result.type === 'snoring' && result.confidence >= min) {
-      return { type: 'snoring', confidence: result.confidence };
+      return { type: 'snoring', confidence: result.confidence, subtype: subtype === 'breathing' ? 'breathing' : null };
     }
-    if (result.type === 'bruxism' && result.confidence >= Math.max(min, 0.5)) {
-      return { type: 'bruxism', confidence: result.confidence };
+    const bruxBar = raw && raw.acousticGrind ? Math.max(min, 0.44) : Math.max(min, 0.48);
+    if (result.type === 'bruxism' && result.confidence >= bruxBar) {
+      return { type: 'bruxism', confidence: result.confidence, acousticGrind: !!(raw && raw.acousticGrind) };
     }
-    // a click inflates the window's loudest 100 ms slice; judge clicky windows
-    // on their 2 s level (the clicks themselves are counted separately)
-    const level = msg.clicks && msg.clicks.length ? msg.rms ?? 0 : this._level(msg);
-    const threshold = this.loudThreshold();
-    // inside an ongoing snoring/grinding bout the in-between windows keep it
-    // together (the model flips between labels); elsewhere a generic sound must
-    // clearly deviate from the night's baseline
+
     const p = this._pending;
     const inBout = !!(p && p.emitted && (p.type === 'snoring' || p.type === 'bruxism'));
-    const snoreish = !!(raw && raw.scores && (raw.scores.snoring || 0) >= BOUT_SNORE_MEAN);
-    // err towards keeping anything that may be grinding: it skips the baseline bar
-    const grindish = !!(raw && raw.scores && (raw.scores.bruxism || 0) >= GRINDISH_SCORE);
+    const snoreish = !!(raw && ((raw.scores && (raw.scores.snoring || 0) >= SNOREISH_SCORE) || raw.subtype === 'breathing'));
+    const grindish = !!(raw && ((raw.scores && (raw.scores.bruxism || 0) >= GRINDISH_SCORE) || raw.acousticGrind));
+    const distinctSound = !!(raw && (raw.subtype === 'movement' || raw.subtype === 'talk'));
+
+    // Only discount 100 ms activeRms on pure isolated click spikes (active >> 2s rms)
+    // when there is no sustained snoring/grinding/movement body in the window.
+    const pureClickSpike =
+      msg.clicks &&
+      msg.clicks.length > 0 &&
+      (msg.activeRms ?? 0) > (msg.rms ?? 0) * 4 &&
+      !grindish &&
+      !snoreish &&
+      !distinctSound;
+    const level = pureClickSpike ? msg.rms ?? 0 : this._level(msg);
+    const threshold = this.loudThreshold();
+    const clearsFloor = level >= threshold || (!pureClickSpike && this._hpLoud(msg));
     const settling = this._inSettle(this._ctxToWall(msg.timestamp));
-    const loud = !settling && level >= threshold && (inBout || snoreish || grindish || level >= this.deviationThreshold());
-    // no "confident quiet" veto: steady background (a fan, AC) is already
-    // absorbed into the floor, and the model often calls a quiet cough "quiet"
-    if (result.type === 'noise' && result.confidence >= 0.4 && loud) {
-      return { type: 'noise', confidence: result.confidence };
+    const loud =
+      !settling &&
+      clearsFloor &&
+      (inBout || snoreish || grindish || distinctSound || level >= this.deviationThreshold());
+
+    if (result.type === 'noise' && result.confidence >= 0.38 && loud) {
+      return { type: 'noise', confidence: result.confidence, subtype };
     }
     if (loud) {
-      // 0.4 at the threshold, rising ~0.1 per 3 dB above it
-      const overDb = 20 * Math.log10(level / threshold);
-      return { type: 'noise', confidence: clamp01(0.4 + overDb / 30) };
+      const ratio = level >= threshold ? level / threshold : (msg.hpActiveRms || level) / Math.max(this._hpFloor || threshold, 1e-6);
+      const overDb = Math.max(0, 20 * Math.log10(Math.max(ratio, 1)));
+      return { type: 'noise', confidence: clamp01(0.4 + overDb / 30), subtype };
     }
     return null;
   }
@@ -813,16 +857,19 @@ export class AudioEngine {
     // the session's first window seeds the floor, so a fan or AC that is
     // already running is background from the start rather than a "sound"
     if (this._floor == null) this._trackLevel(msg);
-    this._noteQuiet(msg);
     const positive = this._effectiveType(result, msg, raw);
-    const grindy = !!(raw && raw.scores && (raw.scores.bruxism || 0) >= GRINDISH_SCORE);
-    const devHit = !!positive && (grindy || this._windowLevel(msg) >= this.deviationThreshold());
+    const grindy = !!(raw && ((raw.scores && (raw.scores.bruxism || 0) >= GRINDISH_SCORE) || raw.acousticGrind));
+    const distinct = !!(raw && (raw.subtype === 'movement' || raw.subtype === 'talk'));
+    const devHit =
+      !!positive &&
+      (grindy || distinct || this._hpLoud(msg) || this._windowLevel(msg) >= this.deviationThreshold());
+    this._noteQuiet(msg, !!positive);
     this._trackLevel(msg);
     this._noteBaseline(msg);
     if (!positive) this._noteBackgroundBand(msg);
 
     if (positive) {
-      const { type, confidence } = positive;
+      const { type, confidence, subtype, acousticGrind } = positive;
       const peak = msg.peak ?? msg.rms ?? 0;
       const level = this._level(msg);
       const p = this._pending;
@@ -833,6 +880,8 @@ export class AudioEngine {
       if (p && compatible && wall - p.lastWall <= CONFIRM_WINDOW_MS) {
         p.count += 1;
         p.votes[type] = (p.votes[type] || 0) + 1;
+        if (subtype) p.subtypes[subtype] = (p.subtypes[subtype] || 0) + 1;
+        if (acousticGrind) p.hadAcousticGrind = true;
         p.lastWall = wall;
         p.lastCtx = ctxTime;
         p.confidences.push(confidence);
@@ -849,6 +898,8 @@ export class AudioEngine {
           type,
           count: 1,
           votes: { [type]: 1 },
+          subtypes: subtype ? { [subtype]: 1 } : {},
+          hadAcousticGrind: !!acousticGrind,
           startWall: wall - WINDOW_SEC * 1000,
           startCtx: ctxTime - WINDOW_SEC,
           lastWall: wall,
@@ -871,8 +922,35 @@ export class AudioEngine {
       }
 
       const cur = this._pending;
-      const specific = cur.votes.snoring ? 'snoring' : cur.votes.bruxism ? 'bruxism' : this._boutSnoring(cur) ? 'snoring' : null;
-      if (specific && (cur.votes[specific] >= this._confirmCount(specific, msg) || (specific === 'snoring' && this._boutSnoring(cur)))) {
+      const snoreCadence =
+        cur.votes.snoring >= 1 &&
+        this._lastSnoreCandWall > 0 &&
+        wall - this._lastSnoreCandWall >= 2500 &&
+        wall - this._lastSnoreCandWall <= SNORE_CADENCE_GAP_MS;
+      const grindBurstMatch =
+        cur.votes.bruxism >= 1 &&
+        (cur.hadAcousticGrind ||
+          (this._lastGrindCandWall > 0 &&
+            wall - this._lastGrindCandWall >= 2000 &&
+            wall - this._lastGrindCandWall <= GRIND_BURST_GAP_MS));
+
+      const specific = cur.votes.bruxism || this._boutBruxism(cur)
+        ? 'bruxism'
+        : cur.votes.snoring || this._boutSnoring(cur)
+        ? 'snoring'
+        : null;
+
+      const specificConfirmed =
+        specific === 'snoring'
+          ? (cur.votes.snoring || 0) >= this._confirmCount('snoring', msg) || this._boutSnoring(cur) || snoreCadence
+          : specific === 'bruxism'
+          ? (cur.votes.bruxism || 0) >= this._confirmCount('bruxism', msg) || this._boutBruxism(cur) || grindBurstMatch
+          : false;
+
+      if (specific && specificConfirmed) {
+        if (specific === 'snoring' && snoreCadence && this._lastLoneSnoreEvent) {
+          this._upgradeRecentLoneSnore();
+        }
         if (!cur.emitted) {
           cur.type = specific;
           this._confirmPending();
@@ -929,7 +1007,48 @@ export class AudioEngine {
   _boutSnoring(p) {
     const e = p.ev;
     if (!e || e.n < BOUT_MIN_WINDOWS) return false;
-    return e.snoring / e.n >= BOUT_SNORE_MEAN && e.snoring > e.bruxism * 1.5;
+    return e.snoring / e.n >= BOUT_SNORE_MEAN && e.snoring > e.bruxism * 1.4;
+  }
+
+  _boutBruxism(p) {
+    const e = p.ev;
+    if (!e || e.n < 2) return false;
+    return e.bruxism / e.n >= BOUT_BRUX_MEAN && e.bruxism >= e.snoring;
+  }
+
+  /** Upgrade a lone snore breath that had been logged as generic noise once the next breath confirms a rhythmic bout. */
+  _upgradeRecentLoneSnore() {
+    const prev = this._lastLoneSnoreEvent;
+    this._lastLoneSnoreEvent = null;
+    if (!prev) return;
+    if (prev.emittedAsNoise && prev.eventId) {
+      this._tally.noiseEpisodes = Math.max(0, this._tally.noiseEpisodes - 1);
+      this._tally.noiseDuration = Math.max(0, this._tally.noiseDuration - prev.durationSec);
+      if (prev.noiseSubtype === 'movement') {
+        this._tally.movementEpisodes = Math.max(0, this._tally.movementEpisodes - 1);
+        this._tally.movementDuration = Math.max(0, this._tally.movementDuration - prev.durationSec);
+      } else if (prev.noiseSubtype === 'talk') {
+        this._tally.talkEpisodes = Math.max(0, this._tally.talkEpisodes - 1);
+        this._tally.talkDuration = Math.max(0, this._tally.talkDuration - prev.durationSec);
+      }
+      this._tally.snoringEpisodes += 1;
+      this._tally.snoringDuration += prev.durationSec;
+      if (prev.subtype === 'breathing') this._tally.breathingDuration += prev.durationSec;
+      if (this.storage) {
+        this.storage.updateEvent(prev.eventId, { type: 'snoring', subtype: prev.subtype || null }).catch(() => {});
+      }
+      this.onEvent({
+        type: 'snoring',
+        subtype: prev.subtype || null,
+        upgradedFrom: 'noise',
+        confidence: prev.confidence,
+        severity: Classifier.severityFor(prev.confidence),
+        peakDb: prev.peakDb,
+        timestamp: prev.timestamp,
+        duration: prev.durationSec,
+        eventId: prev.eventId,
+      });
+    }
   }
 
   // an emitted generic sound turned out to be a snoring/grinding bout
@@ -937,13 +1056,21 @@ export class AudioEngine {
     const p = this._pending;
     const from = p.type;
     this._tally[from + 'Episodes'] = Math.max(0, this._tally[from + 'Episodes'] - 1);
+    if (from === 'noise' && p.noiseSubtype === 'movement') {
+      this._tally.movementEpisodes = Math.max(0, this._tally.movementEpisodes - 1);
+    } else if (from === 'noise' && p.noiseSubtype === 'talk') {
+      this._tally.talkEpisodes = Math.max(0, this._tally.talkEpisodes - 1);
+    }
     this._tally[type + 'Episodes'] += 1;
     p.type = type;
-    if (this.storage) this.storage.updateEvent(p.eventId, { type, subtype: null }).catch(() => {});
+    const subtype = type === 'snoring' && (p.subtypes?.breathing || 0) > (p.votes.snoring || 1) / 2 ? 'breathing' : null;
+    p.snoreSubtype = subtype;
+    if (this.storage) this.storage.updateEvent(p.eventId, { type, subtype }).catch(() => {});
     this._growPending();
     const confidence = avg(p.confidences);
     this.onEvent({
       type,
+      subtype,
       upgradedFrom: from,
       confidence: round3(confidence),
       severity: Classifier.severityFor(confidence),
@@ -977,16 +1104,30 @@ export class AudioEngine {
       timestamp: Math.round(p.startWall),
       hasClip: false,
     };
-    if (p.type === 'noise') {
+    if (p.type === 'snoring') {
+      const sub = (p.subtypes?.breathing || 0) > 0 && (p.subtypes?.breathing || 0) >= (p.votes.snoring || 1) / 2 ? 'breathing' : null;
+      if (sub) rec.subtype = sub;
+      p.snoreSubtype = sub;
+      this._lastSnoreCandWall = p.lastWall;
+    } else if (p.type === 'bruxism') {
+      this._lastGrindCandWall = p.lastWall;
+    } else if (p.type === 'noise') {
       rec.subtype = this._noiseLabel(p, duration);
-      this._handlingEvents.push({ id: p.eventId, start: p.startWall, kind: 'noise' });
-      if (this._handlingEvents.length > 50) this._handlingEvents.shift();
+      p.noiseSubtype = rec.subtype;
+      if (rec.subtype === 'movement') this._tally.movementEpisodes += 1;
+      else if (rec.subtype === 'talk') this._tally.talkEpisodes += 1;
+      // Only treat generic non-talk sounds as potential phone handling on stop
+      if (rec.subtype !== 'talk') {
+        this._handlingEvents.push({ id: p.eventId, start: p.startWall, kind: 'noise', subtype: rec.subtype });
+        if (this._handlingEvents.length > 50) this._handlingEvents.shift();
+      }
     }
     if (this.storage) this.storage.addEvent(rec).catch((e) => console.warn('[AudioEngine] addEvent:', e));
     this._tally[p.type + 'Episodes'] += 1;
 
     this.onEvent({
       type: p.type,
+      subtype: rec.subtype || null,
       confidence: round3(confidence),
       severity,
       peakDb,
@@ -1000,6 +1141,8 @@ export class AudioEngine {
   _growPending() {
     const p = this._pending;
     if (!p.emitted || !this.storage) return;
+    if (p.type === 'snoring') this._lastSnoreCandWall = p.lastWall;
+    if (p.type === 'bruxism') this._lastGrindCandWall = p.lastWall;
     const duration = Math.max(WINDOW_SEC, (p.lastWall - p.startWall) / 1000);
     const confidence = avg(p.confidences);
     this.storage
@@ -1019,20 +1162,62 @@ export class AudioEngine {
     this._pending = null;
     this._negativeStreak = 0;
     if (!p) return;
+    const hadSnoreVote = !!(p.votes && p.votes.snoring);
+    const hadBruxVote = !!(p.votes && p.votes.bruxism);
+    const snoreSub = (p.subtypes?.breathing || 0) > 0 ? 'breathing' : null;
+    if (hadSnoreVote) this._lastSnoreCandWall = p.lastWall;
+    if (hadBruxVote) this._lastGrindCandWall = p.lastWall;
+
     if (!p.emitted) {
-      // a sound the model guessed was snoring/grinding but that never
-      // repeated is still a real sound: log it if it stood out from the room
-      if (!p.devHit || p.maxLevel < this.loudThreshold()) return;
-      p.type = 'noise';
-      this._pending = p;
-      this._confirmPending();
-      this._pending = null;
+      // A single-window acoustic tooth grind is real bruxism (phasic RMMA often lasts 0.5-1.8 s)
+      if (hadBruxVote && p.hadAcousticGrind) {
+        p.type = 'bruxism';
+        this._pending = p;
+        this._confirmPending();
+        this._pending = null;
+      } else {
+        // A sound the model guessed was snoring/grinding that never repeated is still
+        // a real sound if it cleared the ambient floor & deviation check: log it so
+        // useful sounds are never lost, and remember if it was a lone breath so the
+        // next breath in cadence can upgrade it to snoring.
+        if (!p.devHit || (p.maxLevel < this.loudThreshold() && !p.hadHpLoud)) return;
+        p.type = 'noise';
+        this._pending = p;
+        this._confirmPending();
+        this._pending = null;
+        if (hadSnoreVote) {
+          const dur = Math.max(WINDOW_SEC, (p.lastWall - p.startWall) / 1000);
+          this._lastLoneSnoreEvent = {
+            emittedAsNoise: true,
+            eventId: p.eventId,
+            noiseSubtype: p.noiseSubtype,
+            subtype: snoreSub,
+            durationSec: round1(dur),
+            confidence: round3(avg(p.confidences)),
+            peakDb: round1(dbFS(Math.max(...p.peaks))),
+            timestamp: Math.round(p.startWall),
+          };
+        }
+      }
     }
 
     const durationSec = Math.max(WINDOW_SEC, (p.lastWall - p.startWall) / 1000);
     this._tally[p.type + 'Duration'] += durationSec;
+    if (p.type === 'snoring' && p.snoreSubtype === 'breathing') {
+      this._tally.breathingDuration += durationSec;
+    }
     if (p.type === 'noise') {
+      const prevSub = p.noiseSubtype;
       const sub = this._noiseLabel(p, durationSec);
+      if (sub !== prevSub) {
+        if (prevSub === 'movement') this._tally.movementEpisodes = Math.max(0, this._tally.movementEpisodes - 1);
+        if (prevSub === 'talk') this._tally.talkEpisodes = Math.max(0, this._tally.talkEpisodes - 1);
+        if (sub === 'movement') this._tally.movementEpisodes += 1;
+        if (sub === 'talk') this._tally.talkEpisodes += 1;
+        p.noiseSubtype = sub;
+      }
+      if (sub === 'movement') this._tally.movementDuration += durationSec;
+      else if (sub === 'talk') this._tally.talkDuration += durationSec;
       if (this.storage && p.eventId) this.storage.updateEvent(p.eventId, { subtype: sub }).catch(() => {});
     }
     if (p.type === 'bruxism') this._noteGrind(p.startWall, p.lastWall);
@@ -1109,12 +1294,22 @@ export class AudioEngine {
     // label it by the classifier's verdict; "unknown" when it isn't sure —
     // the point is to keep the sound regardless of what it is
     let classifiedAs = 'unknown';
-    if ((result.type === 'snoring' || result.type === 'bruxism') && (result.confidence || 0) >= 0.4) {
+    let hlSubtype = result.subtype || null;
+    if ((result.type === 'snoring' || result.type === 'bruxism') && (result.confidence || 0) >= 0.35) {
       classifiedAs = result.type;
-    } else if (result.type === 'noise' && (result.confidence || 0) >= 0.5) {
+    } else if (result.type === 'noise' && (result.confidence || 0) >= 0.45) {
       classifiedAs = 'noise';
     } else if (rms >= LOUD_NOISE_RMS) {
       classifiedAs = 'noise';
+    }
+    if (classifiedAs === 'noise' && !hlSubtype && msg.data && msg.data.length >= 256) {
+      const sh = result.shape || soundShape(msg.data);
+      if (sh) {
+        const bg = this._backgroundBand();
+        const newTone = bg == null || Math.abs((sh.band ?? 0) - bg) > 3;
+        const sub = labelNoise({ ...sh, stable: newTone ? sh.stable : 0, band: newTone ? sh.band : 0 }, 2);
+        if (sub && sub !== 'other') hlSubtype = sub;
+      }
     }
 
     // collapse with a nearby existing highlight (same loud bout)
@@ -1127,6 +1322,7 @@ export class AudioEngine {
         near.wall = wall;
         near.ctxTime = ctxTime;
         near.classifiedAs = classifiedAs;
+        near.subtype = hlSubtype;
         near.confidence = result.confidence || 0;
         this._requestHighlightClip(near);
         this._persistHighlight(near);
@@ -1147,6 +1343,7 @@ export class AudioEngine {
       rms,
       db,
       classifiedAs,
+      subtype: hlSubtype,
       confidence: result.confidence || 0,
       hasClip: false,
     };
@@ -1172,6 +1369,7 @@ export class AudioEngine {
         db: round1(h.db),
         rms: round3(h.rms),
         classifiedAs: h.classifiedAs,
+        ...(h.subtype ? { subtype: h.subtype } : {}),
         confidence: round3(h.confidence),
         hasClip: h.hasClip,
       })
@@ -1402,6 +1600,10 @@ export class AudioEngine {
     this._apneaKept = [];
     this._handlingEvents = [];
     this._lvlHist = [];
+    this._hpFloor = null;
+    this._lastSnoreCandWall = 0;
+    this._lastGrindCandWall = 0;
+    this._lastLoneSnoreEvent = null;
     this._rr = new RespRateTracker();
     this._clickCluster = null;
     this._clickTimes = [];
@@ -1461,18 +1663,38 @@ export class AudioEngine {
   }
 
   _addShape(p, msg) {
+    if (this._hpLoud(msg)) p.hadHpLoud = true;
     if (!msg.data || msg.data.length < 256) return;
     const sh = soundShape(msg.data);
     if (!sh) return;
-    p.sh = p.sh || { n: 0, tonal: 0, stable: 0, burst: 0, bands: [] };
+    p.sh = p.sh || {
+      n: 0, tonal: 0, stable: 0, burst: 0, fgTonal: 0, fgBurst: 0,
+      rough: 0, subBursts: 0, cMid: 0, cHi: 0, lowShare: 0, midShare: 0, hiShare: 0,
+      fgActiveN: 0, bands: [],
+    };
     p.sh.n += 1;
     p.sh.bands.push(sh.band);
     p.sh.tonal += sh.tonal;
     p.sh.stable += sh.stable;
     p.sh.burst += sh.burst;
+    p.sh.fgTonal += sh.fgTonal ?? sh.tonal;
+    p.sh.fgBurst += sh.fgBurst ?? sh.burst;
+    p.sh.rough += sh.rough ?? 0;
+    p.sh.subBursts += sh.subBursts ?? 0;
+    p.sh.cMid += sh.cMid ?? 0;
+    p.sh.cHi += sh.cHi ?? 0;
+    p.sh.lowShare += sh.lowShare ?? 0;
+    p.sh.midShare += sh.midShare ?? 0;
+    p.sh.hiShare += sh.hiShare ?? 0;
+    if (sh.fgActive) p.sh.fgActiveN += 1;
   }
 
   _noiseLabel(p, durationSec) {
+    // Prefer explicit subtype votes from the acoustic classifier (movement / talk)
+    if (p.subtypes) {
+      if ((p.subtypes.talk || 0) > 0 && (p.subtypes.talk || 0) >= (p.subtypes.movement || 0)) return 'talk';
+      if ((p.subtypes.movement || 0) > 0) return 'movement';
+    }
     if (!p.sh || !p.sh.n) return 'other';
     const n = p.sh.n;
     const bands = [...p.sh.bands].sort((a, b) => a - b);
@@ -1480,7 +1702,25 @@ export class AudioEngine {
     const bg = this._backgroundBand();
     // a steady tone the room always has (mains hum, a fan's whine) is not a buzz
     const newTone = bg == null || Math.abs(band - bg) > 3;
-    return labelNoise({ tonal: p.sh.tonal / n, stable: newTone ? p.sh.stable / n : 0, burst: p.sh.burst / n }, durationSec);
+    return labelNoise(
+      {
+        tonal: p.sh.tonal / n,
+        stable: newTone ? p.sh.stable / n : 0,
+        burst: p.sh.burst / n,
+        band: newTone ? band : 0,
+        fgActive: p.sh.fgActiveN > 0,
+        fgTonal: p.sh.fgTonal / n,
+        fgBurst: p.sh.fgBurst / n,
+        rough: p.sh.rough / n,
+        subBursts: p.sh.subBursts / n,
+        cMid: p.sh.cMid / n,
+        cHi: p.sh.cHi / n,
+        lowShare: p.sh.lowShare / n,
+        midShare: p.sh.midShare / n,
+        hiShare: p.sh.hiShare / n,
+      },
+      durationSec
+    );
   }
 
   _breathAudibleBefore(t) {
@@ -1812,9 +2052,14 @@ function freshTally() {
   return {
     snoringEpisodes: 0,
     bruxismEpisodes: 0,
+    movementEpisodes: 0,
+    talkEpisodes: 0,
     noiseEpisodes: 0,
     snoringDuration: 0,
+    breathingDuration: 0,
     bruxismDuration: 0,
+    movementDuration: 0,
+    talkDuration: 0,
     noiseDuration: 0,
     apneaEvents: 0,
     apneaDuration: 0,

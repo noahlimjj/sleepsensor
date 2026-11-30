@@ -373,7 +373,8 @@ a {
 }
 
 .live-stat--snoring .live-stat-value { color: var(--snoring); }
-.live-stat--bruxism .live-stat-value { color: var(--bruxism); }
+.live-stat--bruxism .live-stat-value { color: var(--nc-grind, var(--bruxism)); }
+.live-stat--movement .live-stat-value { color: var(--nc-move, #7fd17f); }
 .live-stat--noise .live-stat-value { color: var(--noise); }
 .live-stat--elapsed .live-stat-value { color: var(--white); }
 
@@ -647,11 +648,13 @@ a {
   border-radius: var(--radius-full);
 }
 
-.legend-dot--quiet   { background: var(--quiet); }
-.legend-dot--snoring { background: var(--snoring); }
-.legend-dot--bruxism { background: var(--bruxism); }
-.legend-dot--noise   { background: var(--noise); }
-.legend-dot--apnea   { background: var(--apnea); }
+.legend-dot--quiet    { background: var(--quiet); }
+.legend-dot--snoring  { background: var(--snoring); }
+.legend-dot--bruxism  { background: var(--nc-grind, var(--bruxism)); }
+.legend-dot--movement { background: var(--nc-move, #7fd17f); }
+.legend-dot--talk     { background: var(--nc-talk, #b18cff); }
+.legend-dot--noise    { background: var(--noise); }
+.legend-dot--apnea    { background: var(--apnea); }
 
 /* Severity bars */
 .severity-bars {
@@ -1465,3 +1468,47 @@ a {
 @keyframes ss-spin { to { transform: rotate(360deg); } }
 .setting-hint { font-size: 0.8rem; color: var(--mid-light); margin: 6px 0 0 32px; line-height: 1.4; }
 .nc-btn--ghost { flex: 0 0 auto; background: transparent; border: 1px solid var(--mid-dark); color: var(--light); }
+
+/* Category filter pills in Night clips */
+.nc-filters {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 4px;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.nc-filters::-webkit-scrollbar { display: none; }
+.nc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  min-height: 34px;
+  border-radius: var(--radius-full);
+  background: var(--dark);
+  border: 1px solid var(--mid-dark);
+  color: var(--light);
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.nc-chip--active {
+  background: var(--white);
+  color: var(--black);
+  border-color: var(--white);
+  font-weight: 600;
+}
+.nc-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.nc-chip-count {
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.74rem;
+}
