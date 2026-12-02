@@ -118,7 +118,7 @@ export class Storage {
       estimatedAhi: session.estimatedAhi ?? 0,
       lastCheckpoint: session.startTime || now, // updated ~every 60s while recording
       recovered: false, // set true if finalised by crash recovery
-      updatedAt: session.updatedAt || now, // for cloud sync (last-write-wins)
+      updatedAt: session.updatedAt || now,
     };
     const tx = this._tx('sessions', 'readwrite');
     tx.objectStore('sessions').add(rec);
@@ -402,37 +402,6 @@ export class Storage {
     const stores = ['sessions', 'events', 'clips', 'highlights', 'settings'];
     const tx = this._tx(stores, 'readwrite');
     stores.forEach((s) => tx.objectStore(s).clear());
-    await this._done(tx);
-  }
-
-  // ---- cloud-sync helpers (used by js/sync.js) --------------------
-  async _allEvents() {
-    const tx = this._tx('events', 'readonly');
-    return this._req(tx.objectStore('events').getAll());
-  }
-  async _allHighlights() {
-    const tx = this._tx('highlights', 'readonly');
-    return this._req(tx.objectStore('highlights').getAll());
-  }
-  /** Upsert a raw row from the cloud without touching updatedAt (it carries its own). */
-  async _putRaw(store, row) {
-    if (!row || !row.id) return;
-    const tx = this._tx(store, 'readwrite');
-    tx.objectStore(store).put(row);
-    await this._done(tx);
-  }
-  putSessionRaw(row) {
-    return this._putRaw('sessions', row);
-  }
-  putEventRaw(row) {
-    return this._putRaw('events', row);
-  }
-  putHighlightRaw(row) {
-    return this._putRaw('highlights', row);
-  }
-  async deleteRowById(store, id) {
-    const tx = this._tx(store, 'readwrite');
-    tx.objectStore(store).delete(id);
     await this._done(tx);
   }
 }
